@@ -4289,6 +4289,62 @@ mod pallet_benchmarks {
         );
     }
 
+    #[benchmark]
+    fn subscribe_root_claim() {
+        // First subscriber on a validator: queue state created and validator indexed.
+        let coldkey: T::AccountId = whitelisted_caller();
+        let hotkey: T::AccountId = account("batch_claim_hot", 0, 1);
+        Subtensor::<T>::increase_stake_for_hotkey_and_coldkey_on_subnet(
+            &hotkey,
+            &coldkey,
+            NetUid::ROOT,
+            AlphaBalance::from(1_000_u64),
+        );
+        BasketShares::<T>::insert(&hotkey, 1_000_000_u64);
+        BasketRate::<T>::insert(&hotkey, I96F32::from_num(1));
+        assert!(Subtensor::<T>::get_basket_owed_shares(&hotkey, &coldkey) > 0);
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(coldkey.clone()), hotkey.clone(), None);
+
+        assert!(PendingRootClaims::<T>::contains_key(&hotkey, &coldkey));
+        assert_eq!(PendingRootClaimValidatorCount::<T>::get(), 1);
+    }
+
+    #[benchmark]
+    fn unsubscribe_root_claim() {
+        // Last subscriber leaves: queue state dropped and validator swap-removed from a
+        // non-trivial index.
+        let coldkey: T::AccountId = whitelisted_caller();
+        let hotkey: T::AccountId = account("batch_claim_hot", 0, 1);
+        let other: T::AccountId = account("batch_claim_hot", 0, 2);
+        assert_ok!(Subtensor::<T>::enqueue_pending_root_claim(
+            &hotkey, &coldkey, None, 1
+        ));
+        assert_ok!(Subtensor::<T>::enqueue_pending_root_claim(
+            &other, &coldkey, None, 1
+        ));
+
+        #[extrinsic_call]
+        _(RawOrigin::Signed(coldkey.clone()), hotkey.clone());
+
+        assert!(!PendingRootClaims::<T>::contains_key(&hotkey, &coldkey));
+        assert_eq!(PendingRootClaimValidatorCount::<T>::get(), 1);
+    }
+
+    #[benchmark]
+    fn sudo_set_root_claim_batch_config() {
+        let config = RootClaimBatchConfig {
+            min_participants: 50,
+            ..RootClaimBatchConfig::default()
+        };
+
+        #[extrinsic_call]
+        _(RawOrigin::Root, config);
+
+        assert_eq!(RootClaimBatchConfiguration::<T>::get(), config);
+    }
+
     impl_benchmark_test_suite!(
         Subtensor,
         crate::tests::mock::new_test_ext(1),

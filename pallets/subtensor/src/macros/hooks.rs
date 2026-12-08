@@ -22,6 +22,9 @@ mod hooks {
             // Advance the paged beta-index sweep right after the block step (deposit
             // queue drained), charging its bounded page into the hook weight.
             let beta_index_sweep_weight = Self::advance_beta_index_sweep_weight();
+            // Batched root claims run after the coinbase and basket flush and before any
+            // user extrinsic, so no transaction in this block can trade ahead of the sale.
+            let root_claim_batch_weight = Self::process_root_claim_batches_block();
             // Reserve the larger measured hook envelope once per block. The
             // existing MaxEpochsPerBlock scheduler bounds both consensus modes.
             let null_weight =
@@ -42,6 +45,7 @@ mod hooks {
                         .saturating_add(metered_weight)
                         .saturating_add(hotkey_swap_clean_up_weight)
                         .saturating_add(beta_index_sweep_weight)
+                        .saturating_add(root_claim_batch_weight)
                 }
                 Err(e) => {
                     // --- If the block step was unsuccessful, return the weight anyway.
@@ -49,6 +53,7 @@ mod hooks {
                     block_step_weight
                         .saturating_add(hotkey_swap_clean_up_weight)
                         .saturating_add(beta_index_sweep_weight)
+                        .saturating_add(root_claim_batch_weight)
                 }
             }
         }
@@ -257,7 +262,8 @@ mod hooks {
             );
             // Disabled: https://github.com/RaoFoundation/subtensor/pull/1166
             // Self::check_total_stake()?;
-            migrations::migrate_subnet_state::subnet_state::try_state::<T>()
+            migrations::migrate_subnet_state::subnet_state::try_state::<T>()?;
+            Self::check_root_claim_batch_invariants()
         }
 
         fn on_idle(_block: BlockNumberFor<T>, limit: Weight) -> Weight {

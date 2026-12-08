@@ -2261,6 +2261,81 @@ mod dispatches {
             Ok((Some(weight), Pays::Yes).into())
         }
 
+        /// Queues a batched root claim of the caller's owed fund shares on one validator.
+        ///
+        /// Instead of selling its own slice of every basket holding, the request waits in the
+        /// validator's FIFO queue and is executed together with other coldkeys' requests early
+        /// in a later block (before any user extrinsic): every holding is sold **once** for
+        /// the whole batch and the proceeds are split pro-rata to owed shares, then staked on
+        /// root like a direct claim. Execution is drawn from drand randomness: when at least
+        /// `min_participants` requests are queued about one block in `trigger_modulus`
+        /// executes them, and a fallback draw settles any queue roughly once per
+        /// `fallback_modulus` blocks. A request is one-shot; subscribe again for the next
+        /// claim. Use [`Pallet::claim_root_with_hotkey`] for an immediate claim.
+        ///
+        /// # Arguments
+        /// * `origin`: The signature of the caller's coldkey.
+        /// * `hotkey`: The validator whose basket entitlement to redeem.
+        /// * `max_shares`: Most fund shares to redeem; `None` redeems everything owed when the
+        ///   batch executes.
+        ///
+        /// # Events
+        /// * `RootClaimSubscribed`.
+        ///
+        /// # Errors
+        /// * `RootClaimBatchDisabled`: Batched claiming is switched off.
+        /// * `ColdkeySwapAnnounced`: The coldkey has a swap announced or disputed.
+        /// * `RootClaimNothingOwed`: Nothing is owed on this validator, or `max_shares` is zero.
+        /// * `RootClaimAlreadySubscribed`: A request on this validator is already queued.
+        /// * `RootClaimQueueFull`: The validator's queue holds `max_queue_len` requests.
+        #[pallet::call_index(179)]
+        #[pallet::weight(Pallet::<T>::subscribe_root_claim_weight())]
+        pub fn subscribe_root_claim(
+            origin: OriginFor<T>,
+            hotkey: T::AccountId,
+            max_shares: Option<u64>,
+        ) -> DispatchResult {
+            let coldkey = ensure_signed(origin)?;
+            Self::do_subscribe_root_claim(coldkey, hotkey, max_shares)
+        }
+
+        /// Cancels the caller's queued batched root claim on one validator. Allowed even while
+        /// batched claiming is disabled.
+        ///
+        /// # Events
+        /// * `RootClaimUnsubscribed`.
+        ///
+        /// # Errors
+        /// * `RootClaimNotSubscribed`: No request on this validator is queued.
+        #[pallet::call_index(180)]
+        #[pallet::weight(<T as Config>::WeightInfo::unsubscribe_root_claim())]
+        pub fn unsubscribe_root_claim(
+            origin: OriginFor<T>,
+            hotkey: T::AccountId,
+        ) -> DispatchResult {
+            let coldkey = ensure_signed(origin)?;
+            Self::do_unsubscribe_root_claim(coldkey, hotkey)
+        }
+
+        /// --- Sets the batched root claim configuration (root only).
+        ///
+        /// # Events
+        /// * `RootClaimBatchConfigSet`.
+        ///
+        /// # Errors
+        /// * `InvalidRootClaimBatchConfig`: A modulus is zero, a count is zero or above its
+        ///   ceiling, `min_participants` exceeds `max_participants_per_batch`, or the queue
+        ///   cannot hold a full batch.
+        #[pallet::call_index(181)]
+        #[pallet::weight(<T as Config>::WeightInfo::sudo_set_root_claim_batch_config())]
+        pub fn sudo_set_root_claim_batch_config(
+            origin: OriginFor<T>,
+            config: RootClaimBatchConfig,
+        ) -> DispatchResult {
+            ensure_root(origin)?;
+            Self::do_set_root_claim_batch_config(config)
+        }
+
         /// Stakes TAO from the caller's balance directly into a validator's basket.
         ///
         /// The TAO enters by the fund's current holdings: it is split pro-rata across

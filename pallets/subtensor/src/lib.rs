@@ -471,6 +471,129 @@ pub mod pallet {
         Dissolving,
     }
 
+    /// Root-sudo configuration of batched root claiming (see
+    /// `staking::batch_claim_root`). Every field is validated by
+    /// [`RootClaimBatchConfig::is_valid`] before it is stored.
+    #[derive(
+        Encode,
+        Decode,
+        DecodeWithMemTracking,
+        TypeInfo,
+        MaxEncodedLen,
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        Debug,
+    )]
+    pub struct RootClaimBatchConfig {
+        /// Master switch. While false nobody can subscribe and no batch executes; existing
+        /// subscriptions stay queued and can still be cancelled.
+        pub enabled: bool,
+        /// Queued participants a validator needs before the drand-gated main trigger
+        /// executes its batch. The fallback trigger ignores this.
+        pub min_participants: u32,
+        /// The main trigger fires in a block whose drand-derived draw is `0 mod` this
+        /// (`100` = about one block in a hundred).
+        pub trigger_modulus: u64,
+        /// Each block the fallback trigger draws an index in `[0, fallback_modulus)` and
+        /// executes the validator at that index regardless of queue size, so any one
+        /// validator is picked on average once per `fallback_modulus` blocks.
+        pub fallback_modulus: u64,
+        /// Most participants one execution consumes from a validator's queue (FIFO). The
+        /// rest wait for a later trigger.
+        pub max_participants_per_batch: u32,
+        /// Most validator batches one block executes.
+        pub max_batches_per_block: u32,
+        /// Longest queue a validator may hold.
+        pub max_queue_len: u32,
+    }
+
+    impl Default for RootClaimBatchConfig {
+        fn default() -> Self {
+            Self {
+                enabled: true,
+                min_participants: 100,
+                trigger_modulus: 100,
+                fallback_modulus: 14_400,
+                max_participants_per_batch: 128,
+                max_batches_per_block: 4,
+                max_queue_len: 4_096,
+            }
+        }
+    }
+
+    impl RootClaimBatchConfig {
+        /// Hard ceiling on [`Self::max_participants_per_batch`].
+        pub const MAX_PARTICIPANTS_PER_BATCH: u32 = 512;
+        /// Hard ceiling on [`Self::max_batches_per_block`].
+        pub const MAX_BATCHES_PER_BLOCK: u32 = 16;
+        /// Hard ceiling on [`Self::max_queue_len`].
+        pub const MAX_QUEUE_LEN: u32 = 65_536;
+
+        /// Moduli are non-zero (a zero modulus would divide by zero), every count is at
+        /// least one and under its ceiling, a batch can reach the participant threshold, and
+        /// a queue can hold a full batch.
+        pub fn is_valid(&self) -> bool {
+            self.trigger_modulus > 0
+                && self.fallback_modulus > 0
+                && self.min_participants > 0
+                && self.max_participants_per_batch > 0
+                && self.max_participants_per_batch <= Self::MAX_PARTICIPANTS_PER_BATCH
+                && self.min_participants <= self.max_participants_per_batch
+                && self.max_batches_per_block > 0
+                && self.max_batches_per_block <= Self::MAX_BATCHES_PER_BLOCK
+                && self.max_queue_len >= self.max_participants_per_batch
+                && self.max_queue_len <= Self::MAX_QUEUE_LEN
+        }
+    }
+
+    /// One coldkey's pending batched root claim on one validator.
+    #[derive(
+        Encode,
+        Decode,
+        DecodeWithMemTracking,
+        TypeInfo,
+        MaxEncodedLen,
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        Debug,
+    )]
+    pub struct PendingRootClaimRequest {
+        /// Position in the validator's FIFO queue ([`PendingRootClaimQueue`]).
+        pub seq: u32,
+        /// Most fund shares the batch may redeem; `None` redeems everything owed at
+        /// execution time.
+        pub max_shares: Option<u64>,
+    }
+
+    /// FIFO bookkeeping of one validator's pending-claim queue, in the style of
+    /// `pallet_message_queue`'s `BookState`: occupied slots lie in `[head, tail)`, `live`
+    /// of them are occupied (cancellations leave holes, which dequeue skips).
+    #[derive(
+        Encode,
+        Decode,
+        DecodeWithMemTracking,
+        TypeInfo,
+        MaxEncodedLen,
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        Debug,
+        Default,
+    )]
+    pub struct RootClaimQueueState {
+        /// First slot that may still be occupied.
+        pub head: u32,
+        /// Next slot to write.
+        pub tail: u32,
+        /// Occupied slots in `[head, tail)`.
+        pub live: u32,
+    }
+
     /// Struct for NeuronCertificate.
     pub type NeuronCertificateOf = NeuronCertificate;
     /// Data structure for NeuronCertificate information.
@@ -3661,6 +3784,64 @@ pub mod pallet {
     #[pallet::storage]
     pub type BasketClaimForfeitCapTao<T: Config> =
         StorageValue<_, u64, ValueQuery, DefaultBasketClaimForfeitCapTao<T>>;
+
+    /// --- ITEM --> configuration of batched root claiming. Set via
+    /// `sudo_set_root_claim_batch_config`.
+    #[pallet::storage]
+    pub type RootClaimBatchConfiguration<T: Config> =
+        StorageValue<_, RootClaimBatchConfig, ValueQuery>;
+
+    /// --- DMAP ( validator_hotkey, coldkey ) --> the coldkey's pending batched claim on
+    /// that validator. Mirrors [`PendingRootClaimQueue`] one-to-one.
+    #[pallet::storage]
+    pub type PendingRootClaims<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        Blake2_128Concat,
+        T::AccountId,
+        PendingRootClaimRequest,
+        OptionQuery,
+    >;
+
+    /// --- DMAP ( validator_hotkey, seq ) --> coldkey: the validator's FIFO queue of pending
+    /// batched claims. Cancelled slots are removed and leave holes.
+    #[pallet::storage]
+    pub type PendingRootClaimQueue<T: Config> = StorageDoubleMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        Twox64Concat,
+        u32,
+        T::AccountId,
+        OptionQuery,
+    >;
+
+    /// --- MAP ( validator_hotkey ) --> FIFO bookkeeping of its pending-claim queue. A
+    /// missing row is an empty queue.
+    #[pallet::storage]
+    pub type PendingRootClaimQueueStates<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, RootClaimQueueState, ValueQuery>;
+
+    /// --- MAP ( index ) --> validator hotkey with a non-empty pending-claim queue. Dense in
+    /// `[0, PendingRootClaimValidatorCount)` (swap-remove), so a random draw can address it.
+    #[pallet::storage]
+    pub type PendingRootClaimValidators<T: Config> =
+        StorageMap<_, Twox64Concat, u32, T::AccountId, OptionQuery>;
+
+    /// --- MAP ( validator_hotkey ) --> its index in [`PendingRootClaimValidators`].
+    #[pallet::storage]
+    pub type PendingRootClaimValidatorIndex<T: Config> =
+        StorageMap<_, Blake2_128Concat, T::AccountId, u32, OptionQuery>;
+
+    /// --- ITEM --> number of entries in [`PendingRootClaimValidators`].
+    #[pallet::storage]
+    pub type PendingRootClaimValidatorCount<T: Config> = StorageValue<_, u32, ValueQuery>;
+
+    /// --- ITEM --> the last drand round whose randomness drove a batch-claim draw. A round
+    /// is used at most once, so a stalled beacon never re-rolls the same draw.
+    #[pallet::storage]
+    pub type LastRootClaimBatchDrandRound<T: Config> = StorageValue<_, u64, ValueQuery>;
 
     /// --- MAP ( validator_hotkey ) --> `(tao_available, last_refill_block)` of the fund's
     /// `swap_basket` turnover bucket. A missing row is a full bucket (a new fund starts full).

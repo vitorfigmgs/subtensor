@@ -770,30 +770,11 @@ impl<T: Config> Pallet<T> {
         let valued_holdings = Self::plan_basket_claim_rows(holdings, owed_shares, shares_total)?;
 
         let has_terminal_garbage = valued_holdings.iter().any(|row| row.terminal_garbage);
-        let dust_rows: u32 = valued_holdings.iter().filter(|row| row.dust).count() as u32;
-        // What the skipped slices would have paid at the pre-sale quote. Informational only
-        // (the event): nothing in the accounting below depends on it. The claim burns the
-        // whole entitlement, so this value stays in the fund for the remaining holders.
-        let forfeited_est: u64 =
-            valued_holdings
-                .iter()
-                .filter(|row| row.dust)
-                .fold(0u64, |acc, row| {
-                    acc.saturating_add(Self::basket_payout_from(
-                        owed_shares,
-                        row.value,
-                        shares_total,
-                    ))
-                });
         // Threshold check against the payout the claim can actually make: the owed fraction
         // of the redeemed (non-dust) rows' realizable value. A claim that would sell nothing
         // is a no-op that burns nothing.
-        let redeemable_nav: u64 = valued_holdings
-            .iter()
-            .filter(|row| !row.dust)
-            .fold(0u64, |acc, row| acc.saturating_add(row.value));
         let estimated_payout: u64 =
-            Self::basket_payout_from(owed_shares, redeemable_nav, shares_total);
+            Self::basket_claim_estimated_payout(&valued_holdings, owed_shares, shares_total);
         if !ignore_minimum_condition
             && !has_terminal_garbage
             && I96F32::saturating_from_num(estimated_payout)
@@ -808,15 +789,80 @@ impl<T: Config> Pallet<T> {
             return Ok(());
         }
 
-        let escrow = Self::get_beta_escrow_account_id();
-
         // Redeemed slots are counted outside the transaction: a rolled-back redemption
         // still executed its swaps, so the work is charged either way.
-        let realized = &mut outcome.realized;
-        let redeemed_tao = with_transaction(|| {
-            // TAO credited to the staker's root stake, split by source: the root-slot portion is
-            // a stake reassignment (no new TAO on root), while subnet sells realize new TAO that
-            // must also be credited to the root reserves.
+        let paid = Self::redeem_basket_claim(
+            hotkey,
+            &[(coldkey.clone(), owed_shares)],
+            shares_total,
+            &valued_holdings,
+            &mut outcome.realized,
+        )?;
+        let redeemed_tao = paid.first().copied().unwrap_or(0);
+        outcome.tao = outcome.tao.saturating_add(redeemed_tao);
+
+        Ok(())
+    }
+
+    /// What a claim of `owed_shares` out of `shares_total` pays at the pre-sale quote: the
+    /// owed fraction of the redeemed (non-dust) rows' realizable value.
+    pub(crate) fn basket_claim_estimated_payout(
+        valued_holdings: &[ValuedHolding],
+        owed_shares: u64,
+        shares_total: u64,
+    ) -> u64 {
+        let redeemable_nav: u64 = valued_holdings
+            .iter()
+            .filter(|row| !row.dust)
+            .fold(0u64, |acc, row| acc.saturating_add(row.value));
+        Self::basket_payout_from(owed_shares, redeemable_nav, shares_total)
+    }
+
+    /// Redeems `claimants`' owed fund shares on `hotkey`'s basket as **one** fund-level sale.
+    ///
+    /// The claimants are treated as a single aggregate claimant owning `O = Σ owed_i` shares:
+    /// every non-dust holding is sliced once at `O / P`, sold once through its pool, and the
+    /// aggregate is paid at most its NAV-priced entitlement per row (the concavity surplus
+    /// stays in the fund as root cash, exactly as for one claimant). The TAO realized is then
+    /// split between claimants pro-rata to `owed_i / O`, floored; the rounding remainder is
+    /// returned to the fund's root cash slot, so a split never mints or strands TAO.
+    ///
+    /// With a single claimant the split is exact (`owed / owed`) and both remainders are zero,
+    /// so [`Self::root_claim_for_hotkey`] behaves exactly as before this function existed.
+    ///
+    /// Preconditions (enforced by callers): every `owed_i > 0`, `O <= shares_total`, and
+    /// `valued_holdings` was planned with `O` (see [`Self::plan_basket_claim`]).
+    ///
+    /// Runs in its own storage transaction: on any non-terminal swap error everything rolls
+    /// back. Returns the TAO paid to each claimant, in `claimants` order (all zeros when
+    /// nothing was realized, in which case nothing was burned either).
+    pub(crate) fn redeem_basket_claim(
+        hotkey: &T::AccountId,
+        claimants: &[(T::AccountId, u64)],
+        shares_total: u64,
+        valued_holdings: &[ValuedHolding],
+        realized: &mut u32,
+    ) -> Result<Vec<u64>, DispatchError> {
+        let owed_total: u64 = claimants
+            .iter()
+            .try_fold(0u64, |acc, (_, owed)| acc.checked_add(*owed))
+            .ok_or(sp_runtime::ArithmeticError::Overflow)?;
+        if claimants.is_empty() || owed_total == 0 {
+            return Ok(sp_std::vec![0; claimants.len()]);
+        }
+        // A claim can never redeem more than the outstanding fund.
+        ensure!(
+            owed_total <= shares_total,
+            sp_runtime::ArithmeticError::Underflow
+        );
+
+        let dust_rows: u32 = valued_holdings.iter().filter(|row| row.dust).count() as u32;
+        let escrow = Self::get_beta_escrow_account_id();
+
+        with_transaction(|| {
+            // TAO credited to the claimants' root stake, split by source: the root-slot portion
+            // is a stake reassignment (no new TAO on root), while subnet sells realize new TAO
+            // that must also be credited to the root reserves.
             let mut root_slot_tao: u64 = 0;
             let mut claimant_swapped_tao: u64 = 0;
             let mut retained_swapped_tao: u64 = 0;
@@ -836,10 +882,10 @@ impl<T: Config> Pallet<T> {
                     continue;
                 }
                 let slot_entitlement =
-                    Self::basket_payout_from(owed_shares, *slot_value, shares_total);
-                // This staker's pro-rata slice of the holding: slot_alpha * owed / P.
+                    Self::basket_payout_from(owed_total, *slot_value, shares_total);
+                // The aggregate pro-rata slice of the holding: slot_alpha * O / P.
                 let proportional_take =
-                    Self::mul_div_u64(slot_alpha.to_u64(), owed_shares, shares_total);
+                    Self::mul_div_u64(slot_alpha.to_u64(), owed_total, shares_total);
                 // A high-value alpha row can owe at least one rao even when its proportional
                 // alpha slice floors to zero. Sell one atomic alpha unit, pay no more than the
                 // marked entitlement below, and retain the sale surplus as fund root cash.
@@ -867,7 +913,7 @@ impl<T: Config> Pallet<T> {
                 );
 
                 if netuid.is_root() {
-                    // Root slot: already TAO (1:1), just reassign custody escrow -> staker below.
+                    // Root slot: already TAO (1:1), just reassign custody escrow -> claimants.
                     root_slot_tao = root_slot_tao.saturating_add(take);
                     continue;
                 }
@@ -916,9 +962,9 @@ impl<T: Config> Pallet<T> {
                 // fund cash. Otherwise a permissionless deposit followed by a claim can
                 // extract the difference from earlier holders.
                 let realized_tao = tao.to_u64();
-                // A final claimant has no remaining holders to retain a surplus for. Give
-                // them every realized rao so no root cash is stranded behind zero shares.
-                let claimant_tao = if owed_shares == shares_total {
+                // A final claim has no remaining holders to retain a surplus for. Give the
+                // claimants every realized rao so no root cash is stranded behind zero shares.
+                let claimant_tao = if owed_total == shares_total {
                     realized_tao
                 } else {
                     realized_tao.min(slot_entitlement)
@@ -931,58 +977,89 @@ impl<T: Config> Pallet<T> {
             let total_tao: u64 = root_slot_tao.saturating_add(claimant_swapped_tao);
 
             // Nothing was actually realized (every per-holding take floored to zero, or the
-            // swaps returned zero TAO). The marked estimate above can be positive while the raw
+            // swaps returned zero TAO). The marked estimate can be positive while the raw
             // alpha takes floor to zero (high-price, tiny-alpha holdings), so this must NOT
-            // settle: roll back and leave the watermark untouched, otherwise the staker's owed
-            // shares would be burned for a zero payout.
+            // settle: roll back and leave the watermarks untouched, otherwise the claimants'
+            // owed shares would be burned for a zero payout.
             if total_tao == 0 && written_off == 0 {
-                return TransactionOutcome::Rollback(Ok(0));
+                return TransactionOutcome::Rollback(Ok(sp_std::vec![0; claimants.len()]));
             }
+
+            // Split the aggregate between claimants by owed shares, separately per source so
+            // each source's reserve accounting stays exact. Floors only; the remainders are
+            // handled below. One claimant: `x * o / o == x`, so both remainders are zero.
+            let mut paid_root_slot: u64 = 0;
+            let mut paid_swapped: u64 = 0;
+            let mut payouts: Vec<u64> = Vec::with_capacity(claimants.len());
+            for (_, owed) in claimants.iter() {
+                let from_root_slot = Self::mul_div_u64(root_slot_tao, *owed, owed_total);
+                let from_swapped = Self::mul_div_u64(claimant_swapped_tao, *owed, owed_total);
+                paid_root_slot = paid_root_slot.saturating_add(from_root_slot);
+                paid_swapped = paid_swapped.saturating_add(from_swapped);
+                payouts.push(from_root_slot.saturating_add(from_swapped));
+            }
+            // Root-slot rounding dust never left the root reserves: hand custody back to the
+            // fund's escrow slot (a stake reassignment, no reserve change).
+            let root_slot_remainder = root_slot_tao.saturating_sub(paid_root_slot);
+            if root_slot_remainder > 0 {
+                Self::increase_stake_for_hotkey_and_coldkey_on_subnet(
+                    hotkey,
+                    &escrow,
+                    NetUid::ROOT,
+                    root_slot_remainder.into(),
+                );
+            }
+            // Swapped rounding dust already landed in the root subnet account: it is retained
+            // as fund cash alongside the concavity surplus.
+            retained_swapped_tao = retained_swapped_tao
+                .saturating_add(claimant_swapped_tao.saturating_sub(paid_swapped));
 
             // The sale surplus still belongs to the fund. It already landed in the root
             // subnet account, so book it into the fund's root cash slot before burning the
-            // claimant's shares. Together, the remaining alpha and this cash retain the
+            // claimants' shares. Together, the remaining alpha and this cash retain the
             // unclaimed fraction of the pre-sale liquidation NAV (modulo integer floors).
             if retained_swapped_tao > 0 {
                 Self::credit_root_slot(hotkey, &escrow, retained_swapped_tao.into());
             }
 
-            // Stake the redeemed TAO on root for the staker. Only sold TAO is new on root;
+            // Stake the redeemed TAO on root for each claimant. Only sold TAO is new on root;
             // the root-slot portion was already counted in the root reserves.
-            if total_tao > 0 {
-                Self::increase_stake_for_hotkey_and_coldkey_on_subnet(
-                    hotkey,
-                    coldkey,
-                    NetUid::ROOT,
-                    total_tao.into(),
-                );
+            for ((coldkey, _), tao) in claimants.iter().zip(payouts.iter()) {
+                if *tao > 0 {
+                    Self::increase_stake_for_hotkey_and_coldkey_on_subnet(
+                        hotkey,
+                        coldkey,
+                        NetUid::ROOT,
+                        (*tao).into(),
+                    );
+                }
             }
-            if claimant_swapped_tao > 0 {
-                Self::credit_root_reserves(claimant_swapped_tao.into());
+            if paid_swapped > 0 {
+                Self::credit_root_reserves(paid_swapped.into());
             }
 
-            // Claimed root stake must start (or refresh) the unlock hold, same as a
-            // direct add_stake on root — otherwise JIT snipers can deposit → epoch →
-            // claim → immediate remove_stake.
-            if total_tao > 0 {
+            for ((coldkey, _), tao) in claimants.iter().zip(payouts.iter()) {
+                if *tao == 0 {
+                    continue;
+                }
+                // Claimed root stake must start (or refresh) the unlock hold, same as a
+                // direct add_stake on root — otherwise JIT snipers can deposit → epoch →
+                // claim → immediate remove_stake.
                 Self::touch_root_stake_age(coldkey, hotkey);
+                // The claimant's root stake just grew; rebase their claimed watermark so the
+                // new stake does not retroactively inflate their claimable.
+                if let Err(error) = Self::add_stake_adjust_root_claimed_for_hotkey_and_coldkey(
+                    hotkey, coldkey, *tao,
+                ) {
+                    return TransactionOutcome::Rollback(Err(error));
+                }
             }
 
-            // The staker's root stake just grew; rebase their claimed watermark so the new stake
-            // does not retroactively inflate their claimable.
-            if total_tao > 0
-                && let Err(error) = Self::add_stake_adjust_root_claimed_for_hotkey_and_coldkey(
-                    hotkey, coldkey, total_tao,
-                )
-            {
-                return TransactionOutcome::Rollback(Err(error));
-            }
-
-            // Consume the claimed shares and advance the watermark. The whole entitlement
-            // is burned, skipped rows included: the fund keeps exactly `owed / P` of every
+            // Consume the claimed shares and advance the watermarks. The whole entitlement
+            // is burned, skipped rows included: the fund keeps exactly `O / P` of every
             // skipped row for its remaining holders, and no price enters this accounting.
             let remaining = BasketShares::<T>::mutate(hotkey, |p| {
-                *p = p.saturating_sub(owed_shares);
+                *p = p.saturating_sub(owed_total);
                 *p
             });
             if remaining == 0 {
@@ -990,35 +1067,51 @@ impl<T: Config> Pallet<T> {
                 // future revival stamps fresh instead of inheriting a stale splice.
                 Self::retire_beta_display_state(hotkey);
             }
-            BasketClaimed::<T>::mutate(hotkey, coldkey, |claimed| {
-                *claimed = claimed.saturating_add(i128::from(owed_shares));
-            });
-            if BasketClaimed::<T>::get(hotkey, coldkey) >= 0 {
-                HotkeySwapBasketCredits::<T>::remove(coldkey, hotkey);
+            let mut redeemed_total: u64 = 0;
+            for ((coldkey, owed), tao) in claimants.iter().zip(payouts.iter()) {
+                BasketClaimed::<T>::mutate(hotkey, coldkey, |claimed| {
+                    *claimed = claimed.saturating_add(i128::from(*owed));
+                });
+                if BasketClaimed::<T>::get(hotkey, coldkey) >= 0 {
+                    HotkeySwapBasketCredits::<T>::remove(coldkey, hotkey);
+                }
+                redeemed_total = redeemed_total.saturating_add(*tao);
             }
             BasketRedeemedTao::<T>::mutate(hotkey, |total| {
-                *total = total.saturating_add(total_tao.into())
+                *total = total.saturating_add(redeemed_total.into())
             });
 
-            if dust_rows > 0 {
-                Self::deposit_event(Event::BasketClaimDustSkipped {
+            for ((coldkey, owed), tao) in claimants.iter().zip(payouts.iter()) {
+                if dust_rows > 0 {
+                    // What this claimant's skipped slices would have paid at the pre-sale
+                    // quote. Informational only: nothing above depends on it.
+                    let forfeited_est: u64 =
+                        valued_holdings
+                            .iter()
+                            .filter(|row| row.dust)
+                            .fold(0u64, |acc, row| {
+                                acc.saturating_add(Self::basket_payout_from(
+                                    *owed,
+                                    row.value,
+                                    shares_total,
+                                ))
+                            });
+                    Self::deposit_event(Event::BasketClaimDustSkipped {
+                        hotkey: hotkey.clone(),
+                        coldkey: coldkey.clone(),
+                        rows: dust_rows,
+                        forfeited_tao_est: forfeited_est.into(),
+                    });
+                }
+                Self::deposit_event(Event::BasketClaimed {
                     hotkey: hotkey.clone(),
                     coldkey: coldkey.clone(),
-                    rows: dust_rows,
-                    forfeited_tao_est: forfeited_est.into(),
+                    tao: (*tao).into(),
                 });
             }
-            Self::deposit_event(Event::BasketClaimed {
-                hotkey: hotkey.clone(),
-                coldkey: coldkey.clone(),
-                tao: total_tao.into(),
-            });
 
-            TransactionOutcome::Commit(Ok::<u64, DispatchError>(total_tao))
-        })?;
-        outcome.tao = outcome.tao.saturating_add(redeemed_tao);
-
-        Ok(())
+            TransactionOutcome::Commit(Ok::<Vec<u64>, DispatchError>(payouts))
+        })
     }
 
     /// Every row of `hotkey`'s fund as a claim of `owed_shares` out of `shares_total` would
@@ -1044,7 +1137,7 @@ impl<T: Config> Pallet<T> {
     }
 
     /// [`Self::plan_basket_claim`] over an already-read set of holdings.
-    fn plan_basket_claim_rows(
+    pub(crate) fn plan_basket_claim_rows(
         holdings: Vec<(NetUid, AlphaBalance)>,
         owed_shares: u64,
         shares_total: u64,

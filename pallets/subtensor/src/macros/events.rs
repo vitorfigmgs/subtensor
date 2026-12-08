@@ -1133,5 +1133,55 @@ mod events {
             /// Hotkey released.
             hotkey: T::AccountId,
         },
+
+        /// A coldkey queued a batched root claim on a validator.
+        RootClaimSubscribed {
+            /// Validator hotkey whose basket the claim redeems.
+            hotkey: T::AccountId,
+            /// Coldkey that will receive the claim.
+            coldkey: T::AccountId,
+            /// Most fund shares to redeem; `None` redeems everything owed at execution.
+            max_shares: Option<u64>,
+        },
+
+        /// A coldkey cancelled its pending batched root claim.
+        RootClaimUnsubscribed {
+            /// Validator hotkey.
+            hotkey: T::AccountId,
+            /// Coldkey that cancelled.
+            coldkey: T::AccountId,
+        },
+
+        /// A validator's batch of pending root claims was executed: one sale per fund row
+        /// for every participant together. Each paid participant also gets a
+        /// `BasketClaimed` event.
+        RootClaimBatchExecuted {
+            /// Validator hotkey whose basket was redeemed.
+            hotkey: T::AccountId,
+            /// Pending requests consumed from the queue.
+            consumed: u32,
+            /// Participants whose fund shares were redeemed in the shared sale.
+            redeemed: u32,
+            /// TAO staked on root across all participants (shared sale plus deferred
+            /// dividends).
+            tao: TaoBalance,
+            /// True when the fallback trigger (not the participant threshold) selected it.
+            fallback: bool,
+        },
+
+        /// A validator's batch was consumed but its shared sale failed and rolled back. No
+        /// shares were burned; participants can claim directly or subscribe again.
+        RootClaimBatchFailed {
+            /// Validator hotkey.
+            hotkey: T::AccountId,
+            /// Pending requests consumed from the queue.
+            consumed: u32,
+        },
+
+        /// Root set the batched root claim configuration.
+        RootClaimBatchConfigSet {
+            /// The new configuration.
+            config: RootClaimBatchConfig,
+        },
     }
 }

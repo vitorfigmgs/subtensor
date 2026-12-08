@@ -512,5 +512,17 @@ mod errors {
         TooManyWeightsForNullMechanism,
         /// The hotkey still has stake, a registration, a relationship or a position.
         HotkeyStillInUse,
+        /// Batched root claiming is disabled.
+        RootClaimBatchDisabled,
+        /// The coldkey already has a pending batched root claim on this validator.
+        RootClaimAlreadySubscribed,
+        /// The coldkey has no pending batched root claim on this validator.
+        RootClaimNotSubscribed,
+        /// The coldkey owes no fund shares on this validator (or asked for zero shares).
+        RootClaimNothingOwed,
+        /// The validator's pending batched root claim queue is full.
+        RootClaimQueueFull,
+        /// The batched root claim configuration is out of bounds.
+        InvalidRootClaimBatchConfig,
     }
 }

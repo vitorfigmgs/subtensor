@@ -1,5 +1,6 @@
 mod auto_stake_hotkey;
 mod basket_flush;
+mod batch_claim_root;
 mod batch_tx;
 mod beta_pricing;
 mod children;
