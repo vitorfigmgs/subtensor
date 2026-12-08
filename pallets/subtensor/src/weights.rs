@@ -162,12 +162,18 @@ pub trait WeightInfo {
 	// Batched root claims (#3147). Fallback aliases to measured weights until reference CI
 	// benchmarks replace them: subscribe/unsubscribe touch fewer rows than one claim scan,
 	// the config setter writes one value like the threshold setter, and one batch
-	// participant is priced as a full one-unit claim plus its deferred-dividend rows (it
-	// performs no sale of its own, so this over-states it).
+	// participant performs no pool swaps of its own when `d == 0` (only stake/watermark
+	// updates), while `d > 0` settles `d` deferred-dividend rows.
 	fn subscribe_root_claim() -> Weight { Self::claim_root_scan(1) }
 	fn unsubscribe_root_claim() -> Weight { Self::claim_root_scan(1) }
 	fn sudo_set_root_claim_batch_config() -> Weight { Self::sudo_set_root_claim_threshold() }
-	fn root_claim_batch_participant(d: u32) -> Weight { Self::claim_root(d.saturating_add(1)) }
+	fn root_claim_batch_participant(d: u32) -> Weight {
+		if d == 0 {
+			Self::claim_root_scan(1)
+		} else {
+			Self::claim_root(d)
+		}
+	}
 	fn set_auto_parent_delegation_enabled() -> Weight;
 	fn add_stake_burn() -> Weight;
 	fn set_pending_childkey_cooldown() -> Weight;

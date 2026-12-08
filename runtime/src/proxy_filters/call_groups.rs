@@ -509,6 +509,8 @@ call_filter_group!(
     [
         RuntimeCall::SubtensorModule(SubtensorCall::claim_root),
         RuntimeCall::SubtensorModule(SubtensorCall::claim_root_with_hotkey),
+        RuntimeCall::SubtensorModule(SubtensorCall::subscribe_root_claim),
+        RuntimeCall::SubtensorModule(SubtensorCall::unsubscribe_root_claim),
     ]
 );
 
@@ -683,6 +685,7 @@ call_filter_group!(
         RuntimeCall::SubtensorModule(SubtensorCall::terminate_lease),
         RuntimeCall::SubtensorModule(SubtensorCall::trigger_epoch),
         RuntimeCall::SubtensorModule(SubtensorCall::sudo_set_root_claim_threshold),
+        RuntimeCall::SubtensorModule(SubtensorCall::sudo_set_root_claim_batch_config),
         RuntimeCall::SubtensorModule(SubtensorCall::enable_voting_power_tracking),
         RuntimeCall::SubtensorModule(SubtensorCall::disable_voting_power_tracking),
         RuntimeCall::SubtensorModule(SubtensorCall::sudo_set_voting_power_ema_alpha),

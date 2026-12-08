@@ -7,10 +7,10 @@ use super::claim_root::{
 use crate::tests::mock::*;
 use crate::{
     BasketClaimed, BasketShares, ColdkeySwapAnnouncements, Error, Event,
-    LastRootClaimBatchDrandRound, PendingRootClaimQueue, PendingRootClaimQueueStates,
-    PendingRootClaimRequest, PendingRootClaimValidatorCount, PendingRootClaimValidatorIndex,
-    PendingRootClaimValidators, PendingRootClaims, RootClaimBatchConfig,
-    RootClaimBatchConfiguration, RootClaimQueueState, RootClaimableThreshold,
+    LastRootClaimBatchDrandRound, PendingRootClaimQueueStates, PendingRootClaimRequest,
+    PendingRootClaimValidatorCount, PendingRootClaimValidatorIndex, PendingRootClaimValidators,
+    PendingRootClaims, RootClaimBatchConfig, RootClaimBatchConfiguration, RootClaimQueueState,
+    RootClaimableThreshold,
 };
 use frame_support::pallet_prelude::Weight;
 use frame_support::{BoundedVec, assert_noop, assert_ok, assert_storage_noop};
@@ -154,30 +154,24 @@ fn subscribe_enqueues_and_indexes_validator() {
         assert_eq!(
             PendingRootClaims::<Test>::get(hotkey, stakers[0]),
             Some(PendingRootClaimRequest {
-                seq: 0,
+                prev: None,
+                next: Some(stakers[1]),
                 max_shares: None
             })
         );
         assert_eq!(
             PendingRootClaims::<Test>::get(hotkey, stakers[1]),
             Some(PendingRootClaimRequest {
-                seq: 1,
+                prev: Some(stakers[0]),
+                next: None,
                 max_shares: Some(7)
             })
         );
         assert_eq!(
-            PendingRootClaimQueue::<Test>::get(hotkey, 0),
-            Some(stakers[0])
-        );
-        assert_eq!(
-            PendingRootClaimQueue::<Test>::get(hotkey, 1),
-            Some(stakers[1])
-        );
-        assert_eq!(
             PendingRootClaimQueueStates::<Test>::get(hotkey),
             RootClaimQueueState {
-                head: 0,
-                tail: 2,
+                head: Some(stakers[0]),
+                tail: Some(stakers[1]),
                 live: 2
             }
         );
@@ -367,7 +361,6 @@ fn unsubscribe_removes_request_and_unindexes() {
         ));
         log::info!("The staker's request and place in line should be removed");
         assert!(!PendingRootClaims::<Test>::contains_key(hotkey, stakers[0]));
-        assert!(!PendingRootClaimQueue::<Test>::contains_key(hotkey, 0));
         assert!(!PendingRootClaimQueueStates::<Test>::contains_key(hotkey));
         log::info!("The validator's waiting entry should be removed");
         assert_eq!(PendingRootClaimValidatorCount::<Test>::get(), 0);
@@ -810,8 +803,8 @@ fn batch_consumes_fifo_up_to_cap() {
         assert_eq!(
             PendingRootClaimQueueStates::<Test>::get(hotkey),
             RootClaimQueueState {
-                head: 2,
-                tail: 3,
+                head: Some(stakers[2]),
+                tail: Some(stakers[2]),
                 live: 1
             }
         );
@@ -829,19 +822,18 @@ fn dequeue_skips_cancelled_holes() {
         for staker in stakers.iter() {
             subscribe(*staker, hotkey, None);
         }
-        // Cancel the middle request: slot 1 becomes a hole.
+        // Cancel the middle request: intrusive unlink leaves zero holes.
         assert_ok!(SubtensorModule::unsubscribe_root_claim(
             RuntimeOrigin::signed(stakers[1]),
             hotkey
         ));
         invariants();
-        let (popped, scanned) = SubtensorModule::dequeue_pending_root_claims(&hotkey, 2);
-        log::info!("The withdrawn person should be skipped and the other two taken in order");
+        let popped = SubtensorModule::dequeue_pending_root_claims(&hotkey, 2);
+        log::info!("The withdrawn person should be unlinked and the other two taken in order");
         assert_eq!(
             popped.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
             vec![stakers[0], stakers[2]]
         );
-        assert_eq!(scanned, 3);
         assert!(!PendingRootClaimQueueStates::<Test>::contains_key(hotkey));
         invariants();
     });
@@ -987,5 +979,201 @@ fn on_initialize_runs_the_executor() {
         log::info!("The batch should be triggered automatically and pay the staker");
         assert!(root_stake_of(&hotkey, &stakers[0]) > before);
         assert!(!PendingRootClaims::<Test>::contains_key(hotkey, stakers[0]));
+    });
+}
+
+#[test]
+fn mainnet_scale_128_rows_and_128_participants_fit_block_budget() {
+    new_test_ext(1).execute_with(|| {
+        let (hotkey, stakers) = setup_validator(128);
+        let escrow = SubtensorModule::get_beta_escrow_account_id();
+        for i in 1..=127u16 {
+            let netuid = NetUid::from(100 + i);
+            mock_increase_stake_for_hotkey_and_coldkey_on_subnet(
+                &hotkey,
+                &escrow,
+                netuid,
+                1_000_000u64.into(),
+            );
+        }
+        assert_eq!(SubtensorModule::get_basket_holdings(&hotkey).len(), 128);
+        for s in stakers.iter() {
+            subscribe(*s, hotkey, None);
+        }
+        let budget = SubtensorModule::root_claim_batch_block_budget();
+        let (ran, used) =
+            SubtensorModule::try_execute_root_claim_batch(&hotkey, false, 128, budget);
+        assert!(ran, "128-row fund with 128 participants must execute");
+        assert!(used.all_lte(budget), "used weight must stay within budget");
+        assert_eq!(PendingRootClaimQueueStates::<Test>::get(hotkey).live, 0);
+        invariants();
+    });
+}
+
+#[test]
+fn hole_stuffing_cannot_starve_queue_or_exceed_budget() {
+    new_test_ext(1).execute_with(|| {
+        let (hotkey, stakers) = setup_validator(12);
+        set_config(always_main(1, 128));
+        subscribe(stakers[0], hotkey, None);
+        for _ in 0..300 {
+            subscribe(stakers[1], hotkey, None);
+            assert_ok!(SubtensorModule::unsubscribe_root_claim(
+                RuntimeOrigin::signed(stakers[1]),
+                hotkey
+            ));
+        }
+        for s in &stakers[2..12] {
+            subscribe(*s, hotkey, None);
+        }
+        assert_ok!(SubtensorModule::unsubscribe_root_claim(
+            RuntimeOrigin::signed(stakers[0]),
+            hotkey
+        ));
+        inject_pulse(1);
+        let budget = SubtensorModule::root_claim_batch_block_budget();
+        let used = SubtensorModule::process_root_claim_batches_block();
+        assert!(used.all_lte(budget));
+        assert_eq!(PendingRootClaimQueueStates::<Test>::get(hotkey).live, 0);
+        assert!(matches!(
+            batch_events().as_slice(),
+            [Event::RootClaimBatchExecuted {
+                consumed: 10,
+                redeemed: 10,
+                ..
+            }]
+        ));
+        invariants();
+    });
+}
+
+#[test]
+fn rounding_residue_above_basket_shares_does_not_fail_batch() {
+    new_test_ext(1).execute_with(|| {
+        let (hotkey, stakers) = setup_validator(3);
+        for s in stakers.iter() {
+            for _ in 0..5 {
+                let add = 1u64;
+                mock_increase_stake_for_hotkey_and_coldkey_on_subnet(
+                    &hotkey,
+                    s,
+                    NetUid::ROOT,
+                    add.into(),
+                );
+                assert_ok!(
+                    SubtensorModule::add_stake_adjust_root_claimed_for_hotkey_and_coldkey(
+                        &hotkey, s, add
+                    )
+                );
+            }
+        }
+        let shares_total = BasketShares::<Test>::get(hotkey);
+        let owed_sum: u64 = stakers
+            .iter()
+            .map(|s| SubtensorModule::get_basket_owed_shares(&hotkey, s))
+            .sum();
+        assert!(owed_sum > shares_total);
+        for s in stakers.iter() {
+            subscribe(*s, hotkey, None);
+        }
+        let work = SubtensorModule::execute_root_claim_batch(&hotkey, 128, false);
+        assert!(work.ran);
+        assert!(work.outcome.tao > 0);
+        assert!(!matches!(
+            batch_events().as_slice(),
+            [Event::RootClaimBatchFailed { .. }]
+        ));
+        invariants();
+    });
+}
+
+#[test]
+fn event_redeemed_counts_only_actually_redeemed_claimants() {
+    new_test_ext(1).execute_with(|| {
+        let (hotkey, stakers) = setup_validator(3);
+        RootClaimableThreshold::<Test>::insert(NetUid::ROOT, I96F32::from_num(500_000));
+        subscribe(stakers[0], hotkey, None);
+        subscribe(stakers[1], hotkey, Some(1));
+        subscribe(stakers[2], hotkey, Some(1));
+        let _ = SubtensorModule::execute_root_claim_batch(&hotkey, 128, false);
+        assert!(matches!(
+            batch_events().as_slice(),
+            [Event::RootClaimBatchExecuted {
+                consumed: 3,
+                redeemed: 1,
+                ..
+            }]
+        ));
+        invariants();
+    });
+}
+
+#[test]
+fn final_batch_leaves_zero_stranded_dust_behind_zero_shares() {
+    new_test_ext(1).execute_with(|| {
+        let (hotkey, stakers) = setup_validator(3);
+        let owed_sum: u64 = stakers
+            .iter()
+            .map(|s| SubtensorModule::get_basket_owed_shares(&hotkey, s))
+            .sum();
+        BasketShares::<Test>::insert(hotkey, owed_sum);
+        for s in stakers.iter() {
+            subscribe(*s, hotkey, None);
+        }
+        let work = SubtensorModule::execute_root_claim_batch(&hotkey, 128, false);
+        assert!(work.outcome.tao > 0);
+        assert_eq!(BasketShares::<Test>::get(hotkey), 0);
+        assert!(SubtensorModule::get_basket_holdings(&hotkey).is_empty());
+        invariants();
+    });
+}
+
+#[test]
+fn zero_payout_participant_keeps_shares_unburned() {
+    new_test_ext(1).execute_with(|| {
+        let (hotkey, stakers) = setup_validator(2);
+        let escrow = SubtensorModule::get_beta_escrow_account_id();
+        mock_increase_stake_for_hotkey_and_coldkey_on_subnet(
+            &hotkey,
+            &escrow,
+            NetUid::ROOT,
+            5_000_000u64.into(),
+        );
+        BasketShares::<Test>::insert(hotkey, 20_000_000u64);
+        let stake1_before = root_stake_of(&hotkey, &stakers[1]);
+        let claimed1_before = BasketClaimed::<Test>::get(hotkey, stakers[1]);
+        subscribe(stakers[0], hotkey, None);
+        subscribe(stakers[1], hotkey, Some(2));
+        let _ = SubtensorModule::execute_root_claim_batch(&hotkey, 128, false);
+        assert_eq!(root_stake_of(&hotkey, &stakers[1]), stake1_before);
+        assert_eq!(
+            BasketClaimed::<Test>::get(hotkey, stakers[1]),
+            claimed1_before
+        );
+        invariants();
+    });
+}
+
+#[test]
+fn hotkey_swap_migrates_pending_root_claims_and_coldkey_swap_clears_old() {
+    new_test_ext(1).execute_with(|| {
+        let (old_hotkey, stakers) = setup_validator(2);
+        let new_hotkey = U256::from(5555);
+        subscribe(stakers[0], old_hotkey, None);
+        subscribe(stakers[1], old_hotkey, None);
+
+        SubtensorModule::transfer_basket_for_new_hotkey(&old_hotkey, &new_hotkey);
+        assert_eq!(PendingRootClaimQueueStates::<Test>::get(old_hotkey).live, 0);
+        assert_eq!(PendingRootClaimQueueStates::<Test>::get(new_hotkey).live, 2);
+        invariants();
+
+        // Simulate coldkey swap cleanup for stakers[0]
+        crate::StakingHotkeys::<Test>::insert(stakers[0], vec![new_hotkey]);
+        SubtensorModule::remove_coldkey_pending_root_claims(&stakers[0]);
+        assert!(!PendingRootClaims::<Test>::contains_key(
+            new_hotkey, stakers[0]
+        ));
+        assert_eq!(PendingRootClaimQueueStates::<Test>::get(new_hotkey).live, 1);
+        invariants();
     });
 }

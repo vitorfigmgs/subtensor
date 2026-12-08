@@ -548,50 +548,42 @@ pub mod pallet {
         }
     }
 
-    /// One coldkey's pending batched root claim on one validator.
+    /// One coldkey's pending batched root claim on one validator (intrusive FIFO node).
     #[derive(
-        Encode,
-        Decode,
-        DecodeWithMemTracking,
-        TypeInfo,
-        MaxEncodedLen,
-        Clone,
-        Copy,
-        PartialEq,
-        Eq,
-        Debug,
+        Encode, Decode, DecodeWithMemTracking, TypeInfo, MaxEncodedLen, Clone, PartialEq, Eq, Debug,
     )]
-    pub struct PendingRootClaimRequest {
-        /// Position in the validator's FIFO queue ([`PendingRootClaimQueue`]).
-        pub seq: u32,
+    pub struct PendingRootClaimRequest<AccountId> {
+        /// Previous coldkey in the validator's FIFO queue (`None` when head).
+        pub prev: Option<AccountId>,
+        /// Next coldkey in the validator's FIFO queue (`None` when tail).
+        pub next: Option<AccountId>,
         /// Most fund shares the batch may redeem; `None` redeems everything owed at
         /// execution time.
         pub max_shares: Option<u64>,
     }
 
-    /// FIFO bookkeeping of one validator's pending-claim queue, in the style of
-    /// `pallet_message_queue`'s `BookState`: occupied slots lie in `[head, tail)`, `live`
-    /// of them are occupied (cancellations leave holes, which dequeue skips).
+    /// FIFO bookkeeping of one validator's pending-claim queue (intrusive doubly-linked list
+    /// over [`PendingRootClaims`]). Unlinking is O(1) and leaves no holes.
     #[derive(
-        Encode,
-        Decode,
-        DecodeWithMemTracking,
-        TypeInfo,
-        MaxEncodedLen,
-        Clone,
-        Copy,
-        PartialEq,
-        Eq,
-        Debug,
-        Default,
+        Encode, Decode, DecodeWithMemTracking, TypeInfo, MaxEncodedLen, Clone, PartialEq, Eq, Debug,
     )]
-    pub struct RootClaimQueueState {
-        /// First slot that may still be occupied.
-        pub head: u32,
-        /// Next slot to write.
-        pub tail: u32,
-        /// Occupied slots in `[head, tail)`.
+    pub struct RootClaimQueueState<AccountId> {
+        /// First coldkey in the FIFO queue.
+        pub head: Option<AccountId>,
+        /// Last coldkey in the FIFO queue.
+        pub tail: Option<AccountId>,
+        /// Occupied nodes in the queue.
         pub live: u32,
+    }
+
+    impl<AccountId> Default for RootClaimQueueState<AccountId> {
+        fn default() -> Self {
+            Self {
+                head: None,
+                tail: None,
+                live: 0,
+            }
+        }
     }
 
     /// Struct for NeuronCertificate.
@@ -3792,7 +3784,7 @@ pub mod pallet {
         StorageValue<_, RootClaimBatchConfig, ValueQuery>;
 
     /// --- DMAP ( validator_hotkey, coldkey ) --> the coldkey's pending batched claim on
-    /// that validator. Mirrors [`PendingRootClaimQueue`] one-to-one.
+    /// that validator (intrusive FIFO node).
     #[pallet::storage]
     pub type PendingRootClaims<T: Config> = StorageDoubleMap<
         _,
@@ -3800,28 +3792,20 @@ pub mod pallet {
         T::AccountId,
         Blake2_128Concat,
         T::AccountId,
-        PendingRootClaimRequest,
-        OptionQuery,
-    >;
-
-    /// --- DMAP ( validator_hotkey, seq ) --> coldkey: the validator's FIFO queue of pending
-    /// batched claims. Cancelled slots are removed and leave holes.
-    #[pallet::storage]
-    pub type PendingRootClaimQueue<T: Config> = StorageDoubleMap<
-        _,
-        Blake2_128Concat,
-        T::AccountId,
-        Twox64Concat,
-        u32,
-        T::AccountId,
+        PendingRootClaimRequest<T::AccountId>,
         OptionQuery,
     >;
 
     /// --- MAP ( validator_hotkey ) --> FIFO bookkeeping of its pending-claim queue. A
     /// missing row is an empty queue.
     #[pallet::storage]
-    pub type PendingRootClaimQueueStates<T: Config> =
-        StorageMap<_, Blake2_128Concat, T::AccountId, RootClaimQueueState, ValueQuery>;
+    pub type PendingRootClaimQueueStates<T: Config> = StorageMap<
+        _,
+        Blake2_128Concat,
+        T::AccountId,
+        RootClaimQueueState<T::AccountId>,
+        ValueQuery,
+    >;
 
     /// --- MAP ( index ) --> validator hotkey with a non-empty pending-claim queue. Dense in
     /// `[0, PendingRootClaimValidatorCount)` (swap-remove), so a random draw can address it.

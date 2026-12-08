@@ -30,12 +30,9 @@ use sp_std::vec::Vec;
 use substrate_fixed::types::I96F32;
 
 /// Share of the maximum block weight that batch execution may use in one block.
-pub const ROOT_CLAIM_BATCH_BLOCK_WEIGHT_PERCENT: u64 = 10;
+pub const ROOT_CLAIM_BATCH_BLOCK_WEIGHT_PERCENT: u64 = 25;
 /// Most validators the main trigger examines per block.
 pub const ROOT_CLAIM_BATCH_MAX_VALIDATOR_SCAN: u32 = 64;
-/// Queue slots one dequeue may examine per participant it wants. Slots left empty by
-/// cancellations are skipped and paid for, but cannot stall a dequeue indefinitely.
-const ROOT_CLAIM_BATCH_HOLE_SCAN_FACTOR: u32 = 2;
 /// Domain separator for the drand-derived draws.
 const ROOT_CLAIM_BATCH_DOMAIN: &[u8] = b"subtensor/root-claim-batch/v1";
 
@@ -46,18 +43,17 @@ pub(crate) struct RootClaimBatchWork {
     pub outcome: RootClaimOutcome,
     /// Requests consumed from the queue.
     pub consumed: u32,
-    /// Queue slots examined (consumed requests plus skipped holes).
-    pub slots_scanned: u32,
     /// Whether the batch got past its preconditions and consumed its queue.
     pub ran: bool,
 }
 
 impl<T: Config> Pallet<T> {
     // =========================================================================
-    // Queue primitives. Every mutation of the four queue maps goes through these, so
-    // `PendingRootClaims` and `PendingRootClaimQueue` stay in one-to-one correspondence,
-    // `live` equals the number of occupied slots, and a validator is indexed exactly while
-    // its queue is non-empty (checked by `check_root_claim_batch_invariants`).
+    // Queue primitives. Every mutation of the queue maps goes through these, so
+    // `PendingRootClaims` (intrusive doubly-linked list) and `PendingRootClaimQueueStates`
+    // stay consistent, `live` equals the number of queued nodes, and a validator is
+    // indexed exactly while its queue is non-empty (checked by
+    // `check_root_claim_batch_invariants`).
     // =========================================================================
 
     /// Append `coldkey`'s request to the back of `hotkey`'s queue.
@@ -69,19 +65,32 @@ impl<T: Config> Pallet<T> {
     ) -> Result<(), Error<T>> {
         let mut state = PendingRootClaimQueueStates::<T>::get(hotkey);
         ensure!(state.live < max_queue_len, Error::<T>::RootClaimQueueFull);
-        let seq = state.tail;
-        // `tail` only grows while the queue is non-empty and resets when it drains, so
-        // reaching u32::MAX needs four billion subscriptions without the queue ever
-        // emptying. Refuse rather than wrap onto live slots.
-        state.tail = seq.checked_add(1).ok_or(Error::<T>::RootClaimQueueFull)?;
+        ensure!(
+            !PendingRootClaims::<T>::contains_key(hotkey, coldkey),
+            Error::<T>::RootClaimAlreadySubscribed
+        );
         let was_empty = state.live == 0;
+        let prev = state.tail.clone();
+        if let Some(ref prev_ck) = prev {
+            PendingRootClaims::<T>::mutate(hotkey, prev_ck, |entry| {
+                if let Some(req) = entry {
+                    req.next = Some(coldkey.clone());
+                }
+            });
+        } else {
+            state.head = Some(coldkey.clone());
+        }
+        state.tail = Some(coldkey.clone());
         state.live = state.live.saturating_add(1);
 
-        PendingRootClaimQueue::<T>::insert(hotkey, seq, coldkey);
         PendingRootClaims::<T>::insert(
             hotkey,
             coldkey,
-            PendingRootClaimRequest { seq, max_shares },
+            PendingRootClaimRequest {
+                prev,
+                next: None,
+                max_shares,
+            },
         );
         PendingRootClaimQueueStates::<T>::insert(hotkey, state);
         if was_empty {
@@ -90,64 +99,114 @@ impl<T: Config> Pallet<T> {
         Ok(())
     }
 
-    /// Remove `coldkey`'s request from `hotkey`'s queue, wherever it sits.
+    /// Remove `coldkey`'s request from `hotkey`'s queue, wherever it sits, in O(1) with no holes.
     pub(crate) fn remove_pending_root_claim(
         hotkey: &T::AccountId,
         coldkey: &T::AccountId,
-    ) -> Option<PendingRootClaimRequest> {
+    ) -> Option<PendingRootClaimRequest<T::AccountId>> {
         let request = PendingRootClaims::<T>::take(hotkey, coldkey)?;
-        PendingRootClaimQueue::<T>::remove(hotkey, request.seq);
         let mut state = PendingRootClaimQueueStates::<T>::get(hotkey);
-        state.live = state.live.saturating_sub(1);
-        if request.seq == state.head {
-            state.head = state.head.saturating_add(1);
+        if let Some(ref prev_ck) = request.prev {
+            PendingRootClaims::<T>::mutate(hotkey, prev_ck, |entry| {
+                if let Some(req) = entry {
+                    req.next = request.next.clone();
+                }
+            });
+        } else {
+            state.head = request.next.clone();
         }
+        if let Some(ref next_ck) = request.next {
+            PendingRootClaims::<T>::mutate(hotkey, next_ck, |entry| {
+                if let Some(req) = entry {
+                    req.prev = request.prev.clone();
+                }
+            });
+        } else {
+            state.tail = request.prev.clone();
+        }
+        state.live = state.live.saturating_sub(1);
         Self::store_root_claim_queue_state(hotkey, state);
         Some(request)
     }
 
-    /// Pop up to `max` requests from the front of `hotkey`'s queue, skipping (and paying for)
-    /// holes left by cancellations, examining at most `max * HOLE_SCAN_FACTOR` slots.
-    /// Returns the requests in FIFO order and the number of slots examined.
+    /// Pop up to `max` requests from the front of `hotkey`'s queue in FIFO order.
     pub(crate) fn dequeue_pending_root_claims(
         hotkey: &T::AccountId,
         max: u32,
-    ) -> (Vec<(T::AccountId, PendingRootClaimRequest)>, u32) {
+    ) -> Vec<(T::AccountId, PendingRootClaimRequest<T::AccountId>)> {
         let mut state = PendingRootClaimQueueStates::<T>::get(hotkey);
-        let scan_limit = max.saturating_mul(ROOT_CLAIM_BATCH_HOLE_SCAN_FACTOR);
         let mut out = Vec::new();
-        let mut scanned: u32 = 0;
-        let mut seq = state.head;
-        while seq < state.tail && (out.len() as u32) < max && scanned < scan_limit {
-            scanned = scanned.saturating_add(1);
-            if let Some(coldkey) = PendingRootClaimQueue::<T>::take(hotkey, seq)
-                && let Some(request) = PendingRootClaims::<T>::take(hotkey, &coldkey)
-            {
-                if request.seq == seq {
-                    state.live = state.live.saturating_sub(1);
-                    out.push((coldkey, request));
-                } else {
-                    // Unreachable while the primitives above are the only writers: the
-                    // request points at another slot. Keep it where it says it is.
-                    log::error!(
-                        "root claim queue slot {seq} of {hotkey:?} disagrees with its request"
-                    );
-                    PendingRootClaims::<T>::insert(hotkey, &coldkey, request);
-                }
+        let mut cur = state.head.take();
+        while let Some(coldkey) = cur.take() {
+            if (out.len() as u32) >= max {
+                cur = Some(coldkey);
+                break;
             }
-            seq = seq.saturating_add(1);
+            if let Some(request) = PendingRootClaims::<T>::take(hotkey, &coldkey) {
+                cur = request.next.clone();
+                state.live = state.live.saturating_sub(1);
+                out.push((coldkey, request));
+            } else {
+                log::error!(
+                    "root claim queue node {coldkey:?} of {hotkey:?} missing from PendingRootClaims"
+                );
+                break;
+            }
         }
-        state.head = seq;
+        if let Some(ref next_head) = cur {
+            PendingRootClaims::<T>::mutate(hotkey, next_head, |entry| {
+                if let Some(req) = entry {
+                    req.prev = None;
+                }
+            });
+            state.head = cur;
+        } else {
+            state.head = None;
+            state.tail = None;
+            state.live = 0;
+        }
         Self::store_root_claim_queue_state(hotkey, state);
-        (out, scanned)
+        out
     }
 
-    /// Persist `state`, dropping the queue (and its validator index entry) once empty. An
-    /// empty queue resets `head`/`tail`, so holes never outlive their queue.
-    fn store_root_claim_queue_state(hotkey: &T::AccountId, state: RootClaimQueueState) {
+    /// Migrate a validator's pending root claim queue to `new_hotkey` during a hotkey swap.
+    pub(crate) fn transfer_pending_root_claims_for_new_hotkey(
+        old_hotkey: &T::AccountId,
+        new_hotkey: &T::AccountId,
+    ) -> u32 {
+        let state = PendingRootClaimQueueStates::<T>::take(old_hotkey);
         if state.live == 0 {
-            // Every removal deletes its slot, so an empty queue has no slots left in
-            // [head, tail): dropping the state resets both to zero.
+            return 0;
+        }
+        Self::unindex_root_claim_validator(old_hotkey);
+        let mut moved: u32 = 0;
+        for (coldkey, request) in PendingRootClaims::<T>::drain_prefix(old_hotkey) {
+            PendingRootClaims::<T>::insert(new_hotkey, coldkey, request);
+            moved = moved.saturating_add(1);
+        }
+        if moved > 0 {
+            PendingRootClaimQueueStates::<T>::insert(new_hotkey, state);
+            Self::index_root_claim_validator(new_hotkey);
+        }
+        moved
+    }
+
+    /// Remove any pending root claims held by `coldkey` (e.g. when completing a coldkey swap).
+    pub(crate) fn remove_coldkey_pending_root_claims(coldkey: &T::AccountId) {
+        for hotkey in StakingHotkeys::<T>::get(coldkey) {
+            Self::remove_pending_root_claim(&hotkey, coldkey);
+        }
+        for (hotkey, _) in HotkeySwapBasketCredits::<T>::iter_prefix(coldkey) {
+            Self::remove_pending_root_claim(&hotkey, coldkey);
+        }
+    }
+
+    /// Persist `state`, dropping the queue (and its validator index entry) once empty.
+    fn store_root_claim_queue_state(
+        hotkey: &T::AccountId,
+        state: RootClaimQueueState<T::AccountId>,
+    ) {
+        if state.live == 0 {
             PendingRootClaimQueueStates::<T>::remove(hotkey);
             Self::unindex_root_claim_validator(hotkey);
         } else {
@@ -223,11 +282,12 @@ impl<T: Config> Pallet<T> {
             !PendingRootClaims::<T>::contains_key(&hotkey, &coldkey),
             Error::<T>::RootClaimAlreadySubscribed
         );
-        // Only a coldkey with something to claim may take a queue slot. Accrued shares
-        // cannot be conjured, so filling a queue costs real root stake that earned real
-        // dividends, and every executed request burns that accrual.
+        // Only a coldkey with something to claim on a live fund may take a queue slot.
+        // Accrued shares cannot be conjured, so filling a queue costs real root stake
+        // that earned real dividends.
         ensure!(
-            Self::get_basket_owed_shares(&hotkey, &coldkey) > 0,
+            BasketShares::<T>::get(&hotkey) > 0
+                && Self::get_basket_owed_shares(&hotkey, &coldkey) > 0,
             Error::<T>::RootClaimNothingOwed
         );
 
@@ -261,9 +321,11 @@ impl<T: Config> Pallet<T> {
     // Per-block executor.
     // =========================================================================
 
-    /// The batch draws for this block: a 32-byte seed from the newest stored drand pulse,
-    /// or `None` when no pulse newer than the last one used is stored. Records the round, so
-    /// a stalled beacon never re-rolls the same draw in later blocks.
+    /// The batch draws for this block: a 32-byte seed from the newest stored drand pulse
+    /// mixed with the finalized `parent_hash`, or `None` when no pulse newer than the last
+    /// one used is stored. Mixing `parent_hash` ensures user extrinsics in block `N` (after
+    /// `write_pulse` lands) cannot predict block `N+1`'s `on_initialize` draw. Records the
+    /// round, so a stalled beacon never re-rolls the same draw in later blocks.
     fn root_claim_batch_seed() -> Option<[u8; 32]> {
         let round = pallet_drand::LastStoredRound::<T>::get();
         if round <= LastRootClaimBatchDrandRound::<T>::get() {
@@ -271,8 +333,15 @@ impl<T: Config> Pallet<T> {
         }
         let pulse = pallet_drand::Pulses::<T>::get(round)?;
         LastRootClaimBatchDrandRound::<T>::put(round);
+        let parent_hash = frame_system::Pallet::<T>::parent_hash();
         Some(blake2_256(
-            &(ROOT_CLAIM_BATCH_DOMAIN, round, pulse.randomness.as_slice()).encode(),
+            &(
+                ROOT_CLAIM_BATCH_DOMAIN,
+                round,
+                pulse.randomness.as_slice(),
+                parent_hash,
+            )
+                .encode(),
         ))
     }
 
@@ -333,7 +402,8 @@ impl<T: Config> Pallet<T> {
         // Pick candidates before executing anything: an execution that drains a queue
         // swap-removes its validator and would shift the indices under a running scan.
         let mut candidates: Vec<(T::AccountId, bool)> = Vec::new();
-        if let Some(fallback_index) = fallback_draw.checked_rem(config.fallback_modulus)
+        let fallback_mod = config.fallback_modulus.max(u64::from(count));
+        if let Some(fallback_index) = fallback_draw.checked_rem(fallback_mod)
             && fallback_index < u64::from(count)
         {
             used = used.saturating_add(db.reads(1));
@@ -347,9 +417,6 @@ impl<T: Config> Pallet<T> {
                 .checked_rem(u64::from(count))
                 .unwrap_or_default() as u32;
             for step in 0..scan {
-                if candidates.len() as u32 >= config.max_batches_per_block {
-                    break;
-                }
                 let index = start
                     .saturating_add(step)
                     .checked_rem(count)
@@ -390,8 +457,7 @@ impl<T: Config> Pallet<T> {
     /// Size and run one validator's batch inside `remaining` weight. The batch is admitted
     /// only if its worst case fits: the claim envelope for this fund's rows (plus its pending
     /// dividend settlement) for the shared sale, and a per-participant envelope for each
-    /// request taken. Returns whether it ran
-    /// and the weight it actually used.
+    /// request taken. Returns whether it ran and the weight it actually used.
     pub(crate) fn try_execute_root_claim_batch(
         hotkey: &T::AccountId,
         fallback: bool,
@@ -402,26 +468,26 @@ impl<T: Config> Pallet<T> {
         let deferred_origins = DeferredBasketRates::<T>::iter_prefix(hotkey).count() as u32;
         // The fund's rows are fixed for this execution (only the shared sale and the dust
         // sweep inside it touch them), so reserve the claim envelope for this fund's size
-        // rather than the 130-row maximum, whose reservation alone would not fit the
-        // block's batch budget.
+        // rather than the 130-row maximum.
         let rows = Self::get_basket_holdings(hotkey).len() as u32;
         let mut used = db.reads(
             u64::from(deferred_origins)
-                .saturating_add(u64::from(rows))
-                .saturating_add(1),
+                .saturating_add(u64::from(rows).saturating_mul(2))
+                .saturating_add(3),
         );
 
-        // Pending dividend settlement is priced by what is actually queued on this hotkey
-        // (the full envelope once the queue exceeds its bound), not by the coldkey-wide
-        // worst case a direct claim declares and then refunds.
-        // A second row scan covers the re-plan after threshold filtering.
+        // `root_claim_weight_for_work(rows + 1, ...)` already includes `claim_root(rows + 1)`
+        // and `claim_root_scan(rows + 1)`. Add the queue-state read/write for dequeueing and
+        // the pending dividend settlement weight for this hotkey.
         let fund = Self::root_claim_weight_for_work(
             rows.saturating_add(1),
             super::BasketFlushWork::new(0, 0),
         )
-        .saturating_add(<T as Config>::WeightInfo::claim_root_scan(rows))
-        .saturating_add(Self::root_pending_dividend_weight_for(hotkey, true));
+        .saturating_add(Self::root_pending_dividend_weight_for(hotkey, true))
+        .saturating_add(db.reads_writes(1, 1));
         let per = <T as Config>::WeightInfo::root_claim_batch_participant(deferred_origins);
+        // Reserve per-participant dequeue reads/writes alongside participant execution.
+        let per_reserved = per.saturating_add(db.reads_writes(2, 2));
         let Some(spare) = remaining
             .checked_sub(&used)
             .and_then(|r| r.checked_sub(&fund))
@@ -429,8 +495,8 @@ impl<T: Config> Pallet<T> {
             return (false, used);
         };
         let fit = |have: u64, need: u64| -> u64 { have.checked_div(need).unwrap_or(u64::MAX) };
-        let fits =
-            fit(spare.ref_time(), per.ref_time()).min(fit(spare.proof_size(), per.proof_size()));
+        let fits = fit(spare.ref_time(), per_reserved.ref_time())
+            .min(fit(spare.proof_size(), per_reserved.proof_size()));
         let take = u64::from(max_participants).min(fits) as u32;
         if take == 0 {
             return (false, used);
@@ -440,17 +506,11 @@ impl<T: Config> Pallet<T> {
         used = used
             .saturating_add(Self::root_claim_actual_weight(1, 0, &work.outcome))
             .saturating_add(per.saturating_mul(u64::from(work.consumed)))
-            // Each examined slot: queue take, request take; plus the state row.
-            .saturating_add(
-                db.reads_writes(
-                    u64::from(work.slots_scanned)
-                        .saturating_mul(2)
-                        .saturating_add(1),
-                    u64::from(work.slots_scanned)
-                        .saturating_mul(2)
-                        .saturating_add(1),
-                ),
-            );
+            // Queue state + each popped intrusive node (take + prev/next link update).
+            .saturating_add(db.reads_writes(
+                u64::from(work.consumed).saturating_mul(2).saturating_add(1),
+                u64::from(work.consumed).saturating_mul(2).saturating_add(1),
+            ));
         (work.ran, used)
     }
 
@@ -489,7 +549,7 @@ impl<T: Config> Pallet<T> {
         fallback: bool,
     ) -> RootClaimBatchWork {
         let mut work = RootClaimBatchWork::default();
-        if !Self::root_claim_hotkey_fits_declared_budget(hotkey) {
+        if Self::root_claim_hotkey_work(hotkey).is_none() {
             return work;
         }
         let (flush_work, _, flush_completed) = Self::flush_basket_deposits_for_hotkey(hotkey);
@@ -498,10 +558,9 @@ impl<T: Config> Pallet<T> {
             return work;
         }
 
-        let (requests, scanned) = Self::dequeue_pending_root_claims(hotkey, max_participants);
+        let requests = Self::dequeue_pending_root_claims(hotkey, max_participants);
         work.ran = true;
         work.consumed = requests.len() as u32;
-        work.slots_scanned = scanned;
 
         // --- Per-participant settlement, each in its own transaction.
         let mut claimants: Vec<(T::AccountId, u64)> = Vec::new();
@@ -537,11 +596,12 @@ impl<T: Config> Pallet<T> {
         }
 
         // --- The shared sale.
-        let redeemed = claimants.len() as u32;
+        let mut redeemed: u32 = 0;
         let mut failed = false;
         if !claimants.is_empty() {
             match Self::redeem_root_claim_batch(hotkey, claimants, &mut work.outcome) {
-                Ok(payouts) => {
+                Ok((payouts, redeemed_count)) => {
+                    redeemed = redeemed_count;
                     for (coldkey, tao) in payouts {
                         if tao > 0 {
                             work.outcome.tao = work.outcome.tao.saturating_add(tao);
@@ -585,16 +645,16 @@ impl<T: Config> Pallet<T> {
     /// claimant: sweep dust once, plan once at the aggregate, and apply the claim threshold
     /// to each participant's own estimated payout. A participant below the threshold (or
     /// estimated at zero) is left out of the sale and keeps its entitlement, exactly as a
-    /// direct claim of theirs would have been a no-op. Returns each redeemed claimant's TAO.
+    /// direct claim of theirs would have been a no-op. Returns `(payouts, redeemed_count)`.
     fn redeem_root_claim_batch(
         hotkey: &T::AccountId,
         mut claimants: Vec<(T::AccountId, u64)>,
         outcome: &mut RootClaimOutcome,
-    ) -> Result<Vec<(T::AccountId, u64)>, DispatchError> {
+    ) -> Result<(Vec<(T::AccountId, u64)>, u32), DispatchError> {
         let shares_total: u64 = BasketShares::<T>::get(hotkey);
         if shares_total == 0 {
             // Fund drained: nothing realizable; watermarks stay so the shares pay out later.
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let owed_of = |claimants: &[(T::AccountId, u64)]| -> Result<u64, DispatchError> {
             claimants
@@ -602,14 +662,22 @@ impl<T: Config> Pallet<T> {
                 .try_fold(0u64, |acc, (_, owed)| acc.checked_add(*owed))
                 .ok_or_else(|| sp_runtime::ArithmeticError::Overflow.into())
         };
-        let owed_total = owed_of(&claimants)?;
-        // Each participant's owed is bounded by its share of the outstanding fund, so the
-        // sum cannot exceed it while the share accounting is sound. Refuse rather than
-        // redeem more than exists if it ever does.
-        ensure!(
-            owed_total <= shares_total,
-            sp_runtime::ArithmeticError::Underflow
-        );
+        let mut owed_total = owed_of(&claimants)?;
+        // Organic watermark-rebase rounding can leave Σ owed_i slightly above BasketShares.
+        // Clamp against remaining shares_total (matching single-claim `owed.min(shares_total)`)
+        // instead of poisoning the entire batch.
+        if owed_total > shares_total {
+            let mut remaining = shares_total;
+            for (_, owed) in claimants.iter_mut() {
+                *owed = (*owed).min(remaining);
+                remaining = remaining.saturating_sub(*owed);
+            }
+            claimants.retain(|(_, owed)| *owed > 0);
+            if claimants.is_empty() {
+                return Ok((Vec::new(), 0));
+            }
+            owed_total = owed_of(&claimants)?;
+        }
 
         outcome.swept = outcome
             .swept
@@ -618,24 +686,29 @@ impl<T: Config> Pallet<T> {
         outcome.rows = outcome.rows.saturating_add(holdings.len() as u32);
         let mut valued = Self::plan_basket_claim_rows(holdings.clone(), owed_total, shares_total)?;
 
-        let has_terminal_garbage = valued.iter().any(|row| row.terminal_garbage);
         let threshold = RootClaimableThreshold::<T>::get(NetUid::ROOT);
-        let before = claimants.len();
-        claimants.retain(|(_, owed)| {
-            let estimated = Self::basket_claim_estimated_payout(&valued, *owed, shares_total);
-            has_terminal_garbage
-                || (estimated > 0 && I96F32::saturating_from_num(estimated) >= threshold)
-        });
-        if claimants.is_empty() {
-            return Ok(Vec::new());
-        }
-        if claimants.len() != before {
-            // Dust classification depends on the aggregate slice: re-plan at the new one.
-            let owed_total = owed_of(&claimants)?;
+        loop {
+            let has_terminal_garbage = valued.iter().any(|row| row.terminal_garbage);
+            let before = claimants.len();
+            claimants.retain(|(_, owed)| {
+                let estimated = Self::basket_claim_estimated_payout(&valued, *owed, shares_total);
+                has_terminal_garbage
+                    || (estimated > 0 && I96F32::saturating_from_num(estimated) >= threshold)
+            });
+            if claimants.is_empty() {
+                return Ok((Vec::new(), 0));
+            }
+            if claimants.len() == before {
+                break;
+            }
+            // Dust classification depends on the aggregate slice: re-plan at the new one and
+            // re-check threshold in case additional rows became dust.
+            let new_owed_total = owed_of(&claimants)?;
             outcome.rows = outcome.rows.saturating_add(holdings.len() as u32);
-            valued = Self::plan_basket_claim_rows(holdings, owed_total, shares_total)?;
+            valued = Self::plan_basket_claim_rows(holdings.clone(), new_owed_total, shares_total)?;
         }
 
+        let has_terminal_garbage = valued.iter().any(|row| row.terminal_garbage);
         let payouts = Self::redeem_basket_claim(
             hotkey,
             &claimants,
@@ -643,11 +716,18 @@ impl<T: Config> Pallet<T> {
             &valued,
             &mut outcome.realized,
         )?;
-        Ok(claimants
-            .into_iter()
-            .map(|(coldkey, _)| coldkey)
-            .zip(payouts)
-            .collect())
+        let redeemed_count = payouts
+            .iter()
+            .filter(|tao| **tao > 0 || has_terminal_garbage)
+            .count() as u32;
+        Ok((
+            claimants
+                .into_iter()
+                .map(|(coldkey, _)| coldkey)
+                .zip(payouts)
+                .collect(),
+            redeemed_count,
+        ))
     }
 
     /// Structural invariants of the batch-claim queues (used by `try-state` and tests).
@@ -675,24 +755,29 @@ impl<T: Config> Pallet<T> {
                 PendingRootClaimValidatorIndex::<T>::contains_key(&hotkey),
                 "non-empty queue not indexed"
             );
-            let mut live: u32 = 0;
-            for (seq, coldkey) in PendingRootClaimQueue::<T>::iter_prefix(&hotkey) {
-                ensure_ok!(
-                    seq >= state.head && seq < state.tail,
-                    "root claim queue slot outside [head, tail)"
-                );
-                ensure_ok!(
-                    PendingRootClaims::<T>::get(&hotkey, &coldkey).map(|r| r.seq) == Some(seq),
-                    "root claim queue slot without matching request"
-                );
-                live = live.saturating_add(1);
+            let mut walked: u32 = 0;
+            let mut prev: Option<T::AccountId> = None;
+            let mut cur = state.head.clone();
+            let mut last: Option<T::AccountId> = None;
+            while let Some(coldkey) = cur {
+                walked = walked.saturating_add(1);
+                ensure_ok!(walked <= state.live, "cycle in root claim queue");
+                let req = PendingRootClaims::<T>::get(&hotkey, &coldkey)
+                    .ok_or("root claim queue head/next points to missing node")?;
+                ensure_ok!(req.prev == prev, "root claim queue prev pointer mismatch");
+                prev = Some(coldkey.clone());
+                last = Some(coldkey);
+                cur = req.next;
             }
-            ensure_ok!(live == state.live, "root claim queue live count drift");
+            ensure_ok!(last == state.tail, "root claim queue tail pointer mismatch");
+            ensure_ok!(walked == state.live, "root claim queue live count drift");
+            let stored = PendingRootClaims::<T>::iter_prefix(&hotkey).count() as u32;
+            ensure_ok!(stored == state.live, "root claim queue orphan nodes");
         }
-        for (hotkey, _, request) in PendingRootClaims::<T>::iter() {
+        for (hotkey, _, _) in PendingRootClaims::<T>::iter() {
             ensure_ok!(
-                PendingRootClaimQueue::<T>::contains_key(&hotkey, request.seq),
-                "root claim request without queue slot"
+                PendingRootClaimQueueStates::<T>::contains_key(&hotkey),
+                "root claim node without queue state"
             );
         }
         Ok(())

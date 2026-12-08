@@ -998,9 +998,29 @@ impl<T: Config> Pallet<T> {
                 paid_swapped = paid_swapped.saturating_add(from_swapped);
                 payouts.push(from_root_slot.saturating_add(from_swapped));
             }
+            let mut root_slot_remainder = root_slot_tao.saturating_sub(paid_root_slot);
+            let swapped_split_remainder = claimant_swapped_tao.saturating_sub(paid_swapped);
+            if owed_total == shares_total
+                && let Some((idx, _)) = claimants.iter().enumerate().max_by_key(|(_, (_, o))| *o)
+            {
+                // Final claim: no remaining holders exist to retain rounding dust for, so
+                // hand the split remainders to the largest claimant instead of stranding
+                // root cash behind zero shares.
+                if root_slot_remainder > 0 {
+                    payouts[idx] = payouts[idx].saturating_add(root_slot_remainder);
+                    root_slot_remainder = 0;
+                }
+                if swapped_split_remainder > 0 {
+                    payouts[idx] = payouts[idx].saturating_add(swapped_split_remainder);
+                    paid_swapped = paid_swapped.saturating_add(swapped_split_remainder);
+                }
+            } else {
+                // Swapped rounding dust already landed in the root subnet account: it is
+                // retained as fund cash alongside the concavity surplus.
+                retained_swapped_tao = retained_swapped_tao.saturating_add(swapped_split_remainder);
+            }
             // Root-slot rounding dust never left the root reserves: hand custody back to the
             // fund's escrow slot (a stake reassignment, no reserve change).
-            let root_slot_remainder = root_slot_tao.saturating_sub(paid_root_slot);
             if root_slot_remainder > 0 {
                 Self::increase_stake_for_hotkey_and_coldkey_on_subnet(
                     hotkey,
@@ -1009,10 +1029,6 @@ impl<T: Config> Pallet<T> {
                     root_slot_remainder.into(),
                 );
             }
-            // Swapped rounding dust already landed in the root subnet account: it is retained
-            // as fund cash alongside the concavity surplus.
-            retained_swapped_tao = retained_swapped_tao
-                .saturating_add(claimant_swapped_tao.saturating_sub(paid_swapped));
 
             // The sale surplus still belongs to the fund. It already landed in the root
             // subnet account, so book it into the fund's root cash slot before burning the
@@ -1055,20 +1071,16 @@ impl<T: Config> Pallet<T> {
                 }
             }
 
-            // Consume the claimed shares and advance the watermarks. The whole entitlement
-            // is burned, skipped rows included: the fund keeps exactly `O / P` of every
-            // skipped row for its remaining holders, and no price enters this accounting.
-            let remaining = BasketShares::<T>::mutate(hotkey, |p| {
-                *p = p.saturating_sub(owed_total);
-                *p
-            });
-            if remaining == 0 {
-                // This fund life just ended; retire its display baseline/TWR so a
-                // future revival stamps fresh instead of inheriting a stale splice.
-                Self::retire_beta_display_state(hotkey);
-            }
+            // Consume the claimed shares and advance the watermarks. A claimant whose
+            // split payout floored to zero when nothing was written off keeps its shares
+            // instead of burning entitlement for 0 TAO.
+            let mut burned_total: u64 = 0;
             let mut redeemed_total: u64 = 0;
             for ((coldkey, owed), tao) in claimants.iter().zip(payouts.iter()) {
+                if *tao == 0 && written_off == 0 {
+                    continue;
+                }
+                burned_total = burned_total.saturating_add(*owed);
                 BasketClaimed::<T>::mutate(hotkey, coldkey, |claimed| {
                     *claimed = claimed.saturating_add(i128::from(*owed));
                 });
@@ -1076,6 +1088,15 @@ impl<T: Config> Pallet<T> {
                     HotkeySwapBasketCredits::<T>::remove(coldkey, hotkey);
                 }
                 redeemed_total = redeemed_total.saturating_add(*tao);
+            }
+            let remaining = BasketShares::<T>::mutate(hotkey, |p| {
+                *p = p.saturating_sub(burned_total);
+                *p
+            });
+            if remaining == 0 {
+                // This fund life just ended; retire its display baseline/TWR so a
+                // future revival stamps fresh instead of inheriting a stale splice.
+                Self::retire_beta_display_state(hotkey);
             }
             BasketRedeemedTao::<T>::mutate(hotkey, |total| {
                 *total = total.saturating_add(redeemed_total.into())
@@ -2101,6 +2122,10 @@ impl<T: Config> Pallet<T> {
             };
             BasketLiquidityUsed::<T>::insert(new_hotkey, netuid, carried);
         }
+
+        moved_rows = moved_rows.saturating_add(Self::transfer_pending_root_claims_for_new_hotkey(
+            old_hotkey, new_hotkey,
+        ));
 
         moved_rows
     }

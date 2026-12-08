@@ -196,6 +196,15 @@ fn claim_discount(call: &RuntimeCall) -> Weight {
             pallet_subtensor::Pallet::<Runtime>::root_claim_hotkey_declared_weight_for(hotkey)
                 .saturating_sub(root_claim_fee_weight(ROOT_CLAIM_FEE_ALLOWANCE))
         }
+        RuntimeCall::SubtensorModule(SubtensorCall::subscribe_root_claim { .. }) => {
+            // Bill 2% of the direct claim's fee weight while keeping the declared
+            // block-weight floor for spam protection.
+            let fee_weight = root_claim_fee_weight(ROOT_CLAIM_FEE_ALLOWANCE);
+            let target =
+                Weight::from_parts(fee_weight.ref_time() / 50, fee_weight.proof_size() / 50);
+            pallet_subtensor::Pallet::<Runtime>::subscribe_root_claim_weight()
+                .saturating_sub(target)
+        }
         _ => Weight::zero(),
     }
 }

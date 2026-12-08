@@ -1039,6 +1039,7 @@ impl<T: Config> Pallet<T> {
                 }
                 Self::transfer_pending_network_registrations(old_coldkey, new_coldkey)?;
                 Self::transfer_coldkey_rate_limits(old_coldkey, new_coldkey);
+                Self::remove_coldkey_pending_root_claims(old_coldkey);
                 Self::transfer_staking_hotkeys(old_coldkey, new_coldkey);
                 Self::transfer_hotkeys_ownership(old_coldkey, new_coldkey)?;
 
